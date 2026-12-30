@@ -12,6 +12,10 @@ export function computeMedian(values: number[]): number {
   return (a + b) / 2;
 }
 
+export function isSampleSnapshot(snapshot: Pick<PriceSnapshot, 'isBaseline' | 'isSample'>): boolean {
+  return Boolean(snapshot.isSample || snapshot.isBaseline);
+}
+
 export function computeSnapshotStats(snapshots: PriceSnapshot[]): {
   count: number;
   medianJpy: number;
@@ -20,13 +24,24 @@ export function computeSnapshotStats(snapshots: PriceSnapshot[]): {
   latestJpy: number;
   changePctFromFirst: number;
 } {
-  if (snapshots.length === 0) {
+  const realSnapshots = snapshots.filter((s) => !isSampleSnapshot(s));
+  if (realSnapshots.length === 0) {
     return { count: 0, medianJpy: 0, minJpy: 0, maxJpy: 0, latestJpy: 0, changePctFromFirst: 0 };
   }
-  const sorted = [...snapshots].sort((a, b) => a.date.localeCompare(b.date));
+  const sorted = [...realSnapshots].sort((a, b) => a.date.localeCompare(b.date));
   const prices = sorted.map((s) => s.priceJpy);
-  const first = prices[0] ?? 0;
-  const latest = prices[prices.length - 1] ?? 0;
+
+  const byDate = new Map<string, number[]>();
+  for (const s of sorted) {
+    const bucket = byDate.get(s.date) ?? [];
+    bucket.push(s.priceJpy);
+    byDate.set(s.date, bucket);
+  }
+  const orderedDates = Array.from(byDate.keys()).sort();
+  const firstDatePrices = byDate.get(orderedDates[0] ?? '') ?? [];
+  const latestDatePrices = byDate.get(orderedDates[orderedDates.length - 1] ?? '') ?? [];
+  const first = Math.round(computeMedian(firstDatePrices));
+  const latest = Math.round(computeMedian(latestDatePrices));
 
   return {
     count: sorted.length,
@@ -83,7 +98,7 @@ export function buildReissueForecast(
   referenceDateYm = '2026-12',
 ): ForecastPoint[] {
   const figureSnaps = snapshots
-    .filter((s) => s.figureId === figure.id)
+    .filter((s) => s.figureId === figure.id && !isSampleSnapshot(s))
     .sort((a, b) => a.date.localeCompare(b.date));
 
   // Bucket observed snapshots by YYYY-MM
@@ -96,9 +111,10 @@ export function buildReissueForecast(
   }
 
   const historicalMonths = Array.from(byMonth.keys()).sort();
+  const lastHistYm = historicalMonths[historicalMonths.length - 1];
   const baseMedian =
-    figureSnaps.length > 0
-      ? computeMedian(figureSnaps.slice(-3).map((s) => s.priceJpy))
+    lastHistYm && byMonth.has(lastHistYm)
+      ? Math.round(computeMedian(byMonth.get(lastHistYm) ?? [figure.msrpJpy]))
       : figure.msrpJpy;
 
   // Estimate gentle monthly drift from historical data, clamped between -1.2% and +1.8% per month
@@ -238,7 +254,7 @@ function escapeCsvCell(value: string | number): string {
 }
 
 export function snapshotsToCsv(snapshots: PriceSnapshot[]): string {
-  const headers = ['Date', 'Figure ID', 'Source', 'Condition', 'Currency', 'Price', 'Price (JPY)', 'Baseline', 'Notes', 'URL'];
+  const headers = ['Date', 'Figure ID', 'Source', 'Condition', 'Currency', 'Price', 'Price (JPY)', 'Sample', 'Notes', 'URL'];
   const lines = [headers.join(',')];
   for (const s of snapshots) {
     lines.push(
@@ -250,7 +266,7 @@ export function snapshotsToCsv(snapshots: PriceSnapshot[]): string {
         s.currency,
         s.price,
         s.priceJpy,
-        s.isBaseline ? 'yes' : 'no',
+        isSampleSnapshot(s) ? 'yes' : 'no',
         s.notes,
         s.url ?? '',
       ]

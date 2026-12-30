@@ -296,14 +296,17 @@ export function CalculatorView({
             {breakdown.isOver150Eur ? (
               <span className="inline-flex items-center gap-1 text-[#fbbf24]">
                 <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-                {`€${breakdown.cifCustomsValueEur.toFixed(2)} (Above €${EU_DE_MINIMIS_EUR})`}
+                {`Item €${breakdown.itemEur.toFixed(2)} (> €${EU_DE_MINIMIS_EUR} duty)`}
               </span>
             ) : (
               <span className="inline-flex items-center gap-1 text-[#34d399]">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                {`€${breakdown.cifCustomsValueEur.toFixed(2)} (Under €${EU_DE_MINIMIS_EUR})`}
+                {`Item €${breakdown.itemEur.toFixed(2)} (≤ €${EU_DE_MINIMIS_EUR} duty)`}
               </span>
             )}
+          </div>
+          <div className="mt-0.5 text-[11px] text-[#7d8a9d] tabular-nums">
+            {`CIF w/ shipping: €${breakdown.cifCustomsValueEur.toFixed(2)} (VAT base)`}
           </div>
         </div>
 
@@ -775,7 +778,7 @@ export function CalculatorView({
                       Customs duty
                       <span className="ml-2 text-xs text-[#7d8a9d]">
                         {breakdown.euFlatDutyApplied
-                          ? 'EU €3 flat rule (≤ €150)'
+                          ? `EU €3 flat rule (item ≤ €${EU_DE_MINIMIS_EUR})`
                           : `${breakdown.dutyRatePct}% (${state.hsCode === '9503_00_49' ? 'HS 9503 00 49' : state.hsCode === '9503_00_21' ? 'HS 9503 00 21' : 'Custom'})`}
                       </span>
                     </td>
@@ -872,11 +875,10 @@ export function CalculatorView({
                 <tbody className="divide-y divide-[#1d2534]">
                   {shippingRows.map((row) => {
                     const isActive = state.shippingMethod === row.methodId;
-                    const cifEur =
-                      (breakdown.itemPln + row.shippingPln + breakdown.insurancePln) /
-                      Math.max(0.01, fx.rates.EUR);
                     const flatRuleNote =
-                      state.applyEu2026FlatDutyUnder150 && cifEur <= EU_DE_MINIMIS_EUR && cifEur > 0
+                      state.applyEu2026FlatDutyUnder150 &&
+                      breakdown.itemEur <= EU_DE_MINIMIS_EUR &&
+                      breakdown.itemEur > 0
                         ? ' · €3 flat duty'
                         : '';
                     return (

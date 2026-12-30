@@ -126,7 +126,7 @@ export function ForecastView({
             ) : (
               <TrendingDown className="w-3.5 h-3.5 text-[#34d399]" />
             )}
-            {`${endChangePct >= 0 ? '+' : ''}${endChangePct}% vs latest (${formatJpy(currentBase)})`}
+            {`${endChangePct >= 0 ? '+' : ''}${endChangePct}% vs ${stats.count > 0 ? 'latest' : 'MSRP'} (${formatJpy(currentBase)})`}
           </div>
         </div>
 
@@ -162,7 +162,9 @@ export function ForecastView({
                 Reissue-Aware Price Forecast
               </h2>
               <p className="text-xs text-[#8a96a8] mt-0.5">
-                Combines observed monthly trend with scheduled or hypothetical Union Creative reissues.
+                {stats.count > 0
+                  ? 'Combines your logged monthly trend with scheduled or hypothetical Union Creative reissues.'
+                  : 'No real sales logged yet — projecting from catalog MSRP and scheduled reissues (samples excluded).'}
               </p>
             </div>
             <div className="inline-flex p-1 bg-[#0e1117] border border-[#232b3a] rounded-lg">
@@ -320,7 +322,7 @@ export function ForecastView({
           </div>
 
           <p className="text-[11px] leading-relaxed text-[#7d8a9d] border-t border-[#1e2635] pt-3">
-            Projection is an illustrative statistical model derived from local snapshots and scheduled reissues — not financial advice or a live orderbook.
+            Projection is an illustrative statistical model derived from your real logged entries and daily auto-snapshots from the 5 connected live stores (checked hourly in UTC while the server runs) — not financial advice or a live orderbook.
           </p>
         </section>
       </div>

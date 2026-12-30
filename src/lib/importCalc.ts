@@ -83,10 +83,14 @@ export function calculateLandedCost(input: ImportCalcInput): ImportCalcBreakdown
   const fxTaxableOutlayPln = itemPln + shippingPln + insurancePln + proxyFeePln;
   const itemBankFxMarkupPln = fxTaxableOutlayPln * (safeSpreadPct / 100);
 
+  const itemEur = itemPln / eurRate;
+
   // Poland/EU customs value (CIF) uses official NBP rate (excludes buyer's card FX spread & proxy service fee)
   const cifCustomsValuePln = itemPln + shippingPln + insurancePln;
   const cifCustomsValueEur = cifCustomsValuePln / eurRate;
-  const isOver150Eur = cifCustomsValueEur > EU_DE_MINIMIS_EUR;
+
+  // EU €150 customs duty threshold applies to the intrinsic item price alone (excluding shipping & insurance)
+  const isOver150Eur = itemEur > EU_DE_MINIMIS_EUR;
 
   const nominalDutyRatePct = getDutyRatePct(input.hsCode, input.customDutyRatePct);
   let dutyPln = 0;
@@ -132,6 +136,7 @@ export function calculateLandedCost(input: ImportCalcInput): ImportCalcBreakdown
 
   return {
     itemPln: round2(itemPln),
+    itemEur: round2(itemEur),
     itemBankFxMarkupPln: round2(itemBankFxMarkupPln),
     shippingPln: round2(shippingPln),
     insurancePln: round2(insurancePln),

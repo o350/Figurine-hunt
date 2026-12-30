@@ -83,6 +83,7 @@ export interface ImportCalcInput {
 
 export interface ImportCalcBreakdown {
   itemPln: number;
+  itemEur: number;
   itemBankFxMarkupPln: number;
   shippingPln: number;
   insurancePln: number;
@@ -115,6 +116,7 @@ export interface PriceSnapshot {
   notes: string;
   url?: string;
   isBaseline: boolean;
+  isSample?: boolean;
   createdAt: string;
 }
 
@@ -202,4 +204,13 @@ export interface SelectedFinding {
   variantLabel?: string;
 }
 
-
+export interface AutoSnapshotStatus {
+  enabled: boolean;
+  running: boolean;
+  lastRunAt: string | null;
+  lastRunDate: string | null;
+  lastAddedCount: number;
+  lastError: string | null;
+  nextCheckAt: string | null;
+  intervalLabel: string;
+}

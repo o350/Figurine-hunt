@@ -376,7 +376,11 @@ export function InspectorView({
                   type="number"
                   min={0}
                   step="any"
-                  placeholder={`Tracked median: ${stats.medianJpy || figure.msrpJpy}`}
+                  placeholder={
+                    stats.medianJpy > 0
+                      ? `Real median: ${stats.medianJpy}`
+                      : `Catalog MSRP: ${figure.msrpJpy}`
+                  }
                   value={listingPriceJpy}
                   onChange={(e) => setListingPriceJpy(e.target.value)}
                   className="w-full h-10 px-3 rounded-lg bg-[#0e1117] border border-[#2a3446] text-sm font-mono tabular-nums text-[#fafafa] focus:outline-none focus-visible:ring-2 focus-visible:ring-[#00d1c1]"
@@ -420,7 +424,9 @@ export function InspectorView({
                 <span>
                   {anomaly.message}
                   <span className="block mt-1 opacity-80 font-mono tabular-nums">
-                    {`Median baseline: ${formatJpy(stats.medianJpy || figure.msrpJpy)}`}
+                    {stats.medianJpy > 0
+                      ? `Real-sales median: ${formatJpy(stats.medianJpy)}`
+                      : `Catalog MSRP baseline: ${formatJpy(figure.msrpJpy)} (samples excluded)`}
                   </span>
                 </span>
               </div>

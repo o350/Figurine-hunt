@@ -18,7 +18,13 @@ import {
   type RawShopifyProductJson,
   type RawShopifySuggestProduct,
 } from './src/lib/liveMarket';
+import {
+  hasAutoSnapshotForDate,
+  mergeDailySnapshots,
+  pickDailySnapshotCandidates,
+} from './src/lib/autoSnapshot';
 import type {
+  AutoSnapshotStatus,
   CurrencyCode,
   FxRatesResponse,
   ItemCondition,
@@ -388,22 +394,86 @@ function ensureDataDir(): void {
   }
 }
 
-function readSnapshots(): PriceSnapshot[] {
-  ensureDataDir();
-  if (!fs.existsSync(SNAPSHOTS_FILE)) {
-    writeSnapshots(SEED_SNAPSHOTS);
-    return [...SEED_SNAPSHOTS];
-  }
+type SnapshotsReadResult =
+  | { ok: true; snapshots: PriceSnapshot[] }
+  | { ok: false; error: string };
+
+function isValidSnapshotEntry(item: unknown): item is PriceSnapshot {
+  if (!item || typeof item !== 'object') return false;
+  const obj = item as Record<string, unknown>;
+  return (
+    typeof obj.id === 'string' &&
+    typeof obj.figureId === 'string' &&
+    typeof obj.date === 'string' &&
+    typeof obj.price === 'number' &&
+    Number.isFinite(obj.price) &&
+    typeof obj.priceJpy === 'number' &&
+    Number.isFinite(obj.priceJpy) &&
+    typeof obj.currency === 'string' &&
+    typeof obj.source === 'string' &&
+    typeof obj.condition === 'string'
+  );
+}
+
+function readSnapshotsResult(): SnapshotsReadResult {
   try {
-    const raw = fs.readFileSync(SNAPSHOTS_FILE, 'utf-8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!Array.isArray(parsed)) {
-      return [...SEED_SNAPSHOTS];
-    }
-    return parsed as PriceSnapshot[];
-  } catch {
-    return [...SEED_SNAPSHOTS];
+    ensureDataDir();
+  } catch (err) {
+    console.error('Could not access data directory:', err);
+    return {
+      ok: false,
+      error:
+        'Could not access the local data folder (data/). Saving and resetting are disabled to protect your files.',
+    };
   }
+
+  if (!fs.existsSync(SNAPSHOTS_FILE)) {
+    try {
+      writeSnapshots(SEED_SNAPSHOTS);
+      return { ok: true, snapshots: [...SEED_SNAPSHOTS] };
+    } catch (err) {
+      console.error('Could not initialize snapshots.json:', err);
+      return {
+        ok: false,
+        error:
+          'Could not create data/snapshots.json. Check folder permissions; saving is disabled.',
+      };
+    }
+  }
+
+  let raw: string;
+  try {
+    raw = fs.readFileSync(SNAPSHOTS_FILE, 'utf-8');
+  } catch (err) {
+    console.error('Could not read snapshots.json:', err);
+    return {
+      ok: false,
+      error:
+        'Your saved file (data/snapshots.json) could not be read. Saving and resetting are blocked so your file is never overwritten.',
+    };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    console.error('Could not parse snapshots.json:', err);
+    return {
+      ok: false,
+      error:
+        'Your saved file (data/snapshots.json) contains invalid JSON. Fix or restore the file manually — saving and resetting are blocked to prevent data loss.',
+    };
+  }
+
+  if (!Array.isArray(parsed) || !parsed.every(isValidSnapshotEntry)) {
+    return {
+      ok: false,
+      error:
+        'Your saved file (data/snapshots.json) has an unexpected format. Saving and resetting are blocked so your existing file is never overwritten.',
+    };
+  }
+
+  return { ok: true, snapshots: parsed };
 }
 
 function writeSnapshots(snapshots: PriceSnapshot[]): void {
@@ -411,6 +481,174 @@ function writeSnapshots(snapshots: PriceSnapshot[]): void {
   const tmpFile = `${SNAPSHOTS_FILE}.${process.pid}.tmp`;
   fs.writeFileSync(tmpFile, JSON.stringify(snapshots, null, 2), 'utf-8');
   fs.renameSync(tmpFile, SNAPSHOTS_FILE);
+}
+
+// ---------------------------------------------------------------------------
+// Automatic daily snapshot scheduler (5 connected live public JSON stores)
+// ---------------------------------------------------------------------------
+const AUTO_CHECK_INTERVAL_MS = 60 * 60 * 1000;
+const AUTO_STARTUP_DELAY_MS = 10 * 1000;
+
+let autoSnapshotRunning = false;
+let lastAutoRunDate: string | null = null;
+const autoSnapshotStatus: AutoSnapshotStatus = {
+  enabled: true,
+  running: false,
+  lastRunAt: null,
+  lastRunDate: null,
+  lastAddedCount: 0,
+  lastError: null,
+  nextCheckAt: null,
+  intervalLabel: 'Daily (UTC, checked hourly while running)',
+};
+
+function getAutoSnapshotStatusSnapshot(runningOverride?: boolean): AutoSnapshotStatus {
+  return { ...autoSnapshotStatus, running: runningOverride ?? autoSnapshotRunning };
+}
+
+type AutoSnapshotRunOutcome =
+  | {
+      ok: true;
+      addedCount: number;
+      skippedAlreadyComplete: boolean;
+      status: AutoSnapshotStatus;
+      snapshots: PriceSnapshot[];
+    }
+  | {
+      ok: false;
+      statusCode: number;
+      error: string;
+      storageLocked: boolean;
+      status: AutoSnapshotStatus;
+    };
+
+async function runDailyAutoSnapshots(
+  trigger: 'startup' | 'interval' | 'manual',
+): Promise<AutoSnapshotRunOutcome> {
+  if (autoSnapshotRunning) {
+    return {
+      ok: false,
+      statusCode: 409,
+      error: 'A daily snapshot run is already in progress.',
+      storageLocked: false,
+      status: getAutoSnapshotStatusSnapshot(true),
+    };
+  }
+
+  autoSnapshotRunning = true;
+  autoSnapshotStatus.running = true;
+
+  try {
+    const today = new Date().toISOString().slice(0, 10);
+    const existingResult = readSnapshotsResult();
+    if (!existingResult.ok) {
+      autoSnapshotStatus.lastError = existingResult.error;
+      autoSnapshotStatus.nextCheckAt = new Date(Date.now() + AUTO_CHECK_INTERVAL_MS).toISOString();
+      return {
+        ok: false,
+        statusCode: 409,
+        error: existingResult.error,
+        storageLocked: true,
+        status: getAutoSnapshotStatusSnapshot(false),
+      };
+    }
+
+    const figureIds = FIGURE_CATALOG.map((f) => f.id);
+    if (
+      trigger !== 'manual' &&
+      (lastAutoRunDate === today || hasAutoSnapshotForDate(existingResult.snapshots, today, figureIds))
+    ) {
+      if (hasAutoSnapshotForDate(existingResult.snapshots, today, figureIds)) {
+        lastAutoRunDate = today;
+        autoSnapshotStatus.lastRunDate = today;
+      }
+      autoSnapshotStatus.lastError = null;
+      autoSnapshotStatus.nextCheckAt = new Date(Date.now() + AUTO_CHECK_INTERVAL_MS).toISOString();
+      return {
+        ok: true,
+        addedCount: 0,
+        skippedAlreadyComplete: true,
+        status: getAutoSnapshotStatusSnapshot(false),
+        snapshots: [...existingResult.snapshots].sort((a, b) => b.date.localeCompare(a.date)),
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const fx = await fetchNbpRates(false);
+    const settled = await Promise.allSettled(
+      FIGURE_CATALOG.map((fig) => fetchLiveMarketForFigure(fig.id, trigger === 'manual')),
+    );
+
+    const incoming: PriceSnapshot[] = [];
+    let anyStoreLive = false;
+
+    for (const outcome of settled) {
+      if (outcome.status !== 'fulfilled') continue;
+      const market = outcome.value;
+      if (market.sources.some((s) => LIVE_STORES.some((ls) => ls.storeId === s.id) && s.status === 'live')) {
+        anyStoreLive = true;
+      }
+      incoming.push(
+        ...pickDailySnapshotCandidates(market.listings, market.figureId, today, fx.rates, nowIso),
+      );
+    }
+
+    const { next, addedCount } = mergeDailySnapshots(existingResult.snapshots, incoming);
+
+    if (addedCount > 0) {
+      try {
+        writeSnapshots(next);
+      } catch (err) {
+        const msg = 'Could not write daily snapshots to data/snapshots.json.';
+        console.error(msg, err);
+        autoSnapshotStatus.lastError = msg;
+        autoSnapshotStatus.nextCheckAt = new Date(Date.now() + AUTO_CHECK_INTERVAL_MS).toISOString();
+        return {
+          ok: false,
+          statusCode: 500,
+          error: msg,
+          storageLocked: true,
+          status: getAutoSnapshotStatusSnapshot(false),
+        };
+      }
+    }
+
+    autoSnapshotStatus.lastRunAt = nowIso;
+    autoSnapshotStatus.lastAddedCount = addedCount;
+    autoSnapshotStatus.nextCheckAt = new Date(Date.now() + AUTO_CHECK_INTERVAL_MS).toISOString();
+
+    if (anyStoreLive) {
+      lastAutoRunDate = today;
+      autoSnapshotStatus.lastRunDate = today;
+      autoSnapshotStatus.lastError = null;
+    } else {
+      autoSnapshotStatus.lastError =
+        'No connected live stores could be reached during the snapshot check. Will retry automatically.';
+    }
+
+    return {
+      ok: true,
+      addedCount,
+      skippedAlreadyComplete: false,
+      status: getAutoSnapshotStatusSnapshot(false),
+      snapshots: [...next].sort((a, b) => b.date.localeCompare(a.date)),
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Daily snapshot check failed.';
+    console.error('Daily auto-snapshot error:', err);
+    autoSnapshotStatus.lastError = msg;
+    autoSnapshotStatus.nextCheckAt = new Date(Date.now() + AUTO_CHECK_INTERVAL_MS).toISOString();
+    return {
+      ok: false,
+      statusCode: 502,
+      error: msg,
+      storageLocked: false,
+      status: getAutoSnapshotStatusSnapshot(false),
+    };
+  } finally {
+    autoSnapshotRunning = false;
+    autoSnapshotStatus.running = false;
+  }
 }
 
 function sanitizeHttpUrl(raw: unknown): string | undefined {
@@ -550,11 +788,22 @@ app.get('/api/live-listings', async (req: Request, res: Response) => {
 });
 
 app.get('/api/snapshots', (_req: Request, res: Response) => {
-  const snapshots = readSnapshots().sort((a, b) => b.date.localeCompare(a.date));
-  res.json({ snapshots });
+  const result = readSnapshotsResult();
+  if (!result.ok) {
+    res.status(500).json({ error: result.error, storageLocked: true, snapshots: [] });
+    return;
+  }
+  const snapshots = [...result.snapshots].sort((a, b) => b.date.localeCompare(a.date));
+  res.json({ snapshots, storageLocked: false });
 });
 
 app.post('/api/snapshots', async (req: Request, res: Response) => {
+  const existingResult = readSnapshotsResult();
+  if (!existingResult.ok) {
+    res.status(409).json({ error: existingResult.error, storageLocked: true });
+    return;
+  }
+
   const body = req.body as Record<string, unknown>;
   const figureId = typeof body.figureId === 'string' ? body.figureId : '';
   const date = typeof body.date === 'string' ? body.date : '';
@@ -608,13 +857,18 @@ app.post('/api/snapshots', async (req: Request, res: Response) => {
     notes,
     url,
     isBaseline: false,
+    isSample: false,
     createdAt: new Date().toISOString(),
   };
 
-  const existing = readSnapshots();
-  const next = [snapshot, ...existing];
-  writeSnapshots(next);
-  res.status(201).json({ snapshot });
+  try {
+    const next = [snapshot, ...existingResult.snapshots];
+    writeSnapshots(next);
+    res.status(201).json({ snapshot });
+  } catch (err) {
+    console.error('Could not save snapshots.json:', err);
+    res.status(500).json({ error: 'Could not write to data/snapshots.json.', storageLocked: true });
+  }
 });
 
 app.delete('/api/snapshots/:id', (req: Request, res: Response) => {
@@ -623,19 +877,60 @@ app.delete('/api/snapshots/:id', (req: Request, res: Response) => {
     res.status(400).json({ error: 'Snapshot id is required.' });
     return;
   }
-  const existing = readSnapshots();
-  const filtered = existing.filter((s) => s.id !== id);
-  if (filtered.length === existing.length) {
+  const existingResult = readSnapshotsResult();
+  if (!existingResult.ok) {
+    res.status(409).json({ error: existingResult.error, storageLocked: true });
+    return;
+  }
+  const filtered = existingResult.snapshots.filter((s) => s.id !== id);
+  if (filtered.length === existingResult.snapshots.length) {
     res.status(404).json({ error: 'Snapshot not found.' });
     return;
   }
-  writeSnapshots(filtered);
-  res.json({ deletedId: id });
+  try {
+    writeSnapshots(filtered);
+    res.json({ deletedId: id });
+  } catch (err) {
+    console.error('Could not update snapshots.json:', err);
+    res.status(500).json({ error: 'Could not update data/snapshots.json.', storageLocked: true });
+  }
 });
 
 app.post('/api/snapshots/reset', (_req: Request, res: Response) => {
-  writeSnapshots(SEED_SNAPSHOTS);
-  res.json({ snapshots: SEED_SNAPSHOTS });
+  const existingResult = readSnapshotsResult();
+  if (!existingResult.ok) {
+    res.status(409).json({ error: existingResult.error, storageLocked: true });
+    return;
+  }
+  try {
+    writeSnapshots(SEED_SNAPSHOTS);
+    res.json({ snapshots: SEED_SNAPSHOTS });
+  } catch (err) {
+    console.error('Could not reset snapshots.json:', err);
+    res.status(500).json({ error: 'Could not write to data/snapshots.json.', storageLocked: true });
+  }
+});
+
+app.get('/api/auto-snapshots/status', (_req: Request, res: Response) => {
+  res.json({ status: getAutoSnapshotStatusSnapshot() });
+});
+
+app.post('/api/auto-snapshots/run', async (_req: Request, res: Response) => {
+  const outcome = await runDailyAutoSnapshots('manual');
+  if (!outcome.ok) {
+    res.status(outcome.statusCode).json({
+      error: outcome.error,
+      storageLocked: outcome.storageLocked,
+      status: outcome.status,
+    });
+    return;
+  }
+  res.json({
+    addedCount: outcome.addedCount,
+    skippedAlreadyComplete: outcome.skippedAlreadyComplete,
+    status: outcome.status,
+    snapshots: outcome.snapshots,
+  });
 });
 
 app.post('/api/market-lookup', async (req: Request, res: Response) => {
@@ -793,6 +1088,13 @@ async function startServer() {
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Calne Ca Tracker listening on http://localhost:${PORT}`);
+    autoSnapshotStatus.nextCheckAt = new Date(Date.now() + AUTO_STARTUP_DELAY_MS).toISOString();
+    setTimeout(() => {
+      void runDailyAutoSnapshots('startup');
+    }, AUTO_STARTUP_DELAY_MS).unref();
+    setInterval(() => {
+      void runDailyAutoSnapshots('interval');
+    }, AUTO_CHECK_INTERVAL_MS).unref();
   });
 }
 

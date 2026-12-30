@@ -22,6 +22,7 @@ import type {
 interface LiveMarketPanelProps {
   figure: FigureSpec;
   fx: FxRatesResponse;
+  storageLocked?: boolean;
   onSendToCalculator: (finding: SelectedFinding) => void;
   onAuthenticateListing: (finding: SelectedFinding) => void;
   onLogListing: (listing: LiveListing) => Promise<void>;
@@ -30,6 +31,7 @@ interface LiveMarketPanelProps {
 export function LiveMarketPanel({
   figure,
   fx,
+  storageLocked = false,
   onSendToCalculator,
   onAuthenticateListing,
   onLogListing,
@@ -416,10 +418,10 @@ export function LiveMarketPanel({
                         </button>
                         <button
                           type="button"
-                          disabled={isLogging || isLogged}
+                          disabled={storageLocked || isLogging || isLogged}
                           onClick={() => void handleLog(item)}
                           aria-label={`Log ${item.storeName} ${item.variantLabel} price to history`}
-                          className="inline-flex items-center gap-1 text-xs text-[#9aa6b8] hover:text-[#fafafa] disabled:text-[#00d1c1] cursor-pointer disabled:cursor-default"
+                          className="inline-flex items-center gap-1 text-xs text-[#9aa6b8] hover:text-[#fafafa] disabled:text-[#64748b] disabled:opacity-60 cursor-pointer disabled:cursor-default"
                         >
                           {isLogging ? (
                             <Loader2 className="w-3 h-3 animate-spin" />

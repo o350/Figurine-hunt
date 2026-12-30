@@ -15,23 +15,73 @@ test('computeMedian handles odd and even arrays cleanly', () => {
   assert.equal(computeMedian([10000, 20000, 30000, 40000]), 25000);
 });
 
-test('computeSnapshotStats computes min, max, median, latest, and drift', () => {
+test('computeSnapshotStats excludes sample baseline rows and computes stats from real entries', () => {
   const sample = SEED_SNAPSHOTS.filter((s) => s.figureId === 'hdge-12-calra');
-  const stats = computeSnapshotStats(sample);
-  assert.equal(stats.count, sample.length);
+  const emptyStats = computeSnapshotStats(sample);
+  assert.equal(emptyStats.count, 0);
+  assert.equal(emptyStats.medianJpy, 0);
+
+  const real = sample.map((s) => ({ ...s, isBaseline: false, isSample: false }));
+  const stats = computeSnapshotStats(real);
+  assert.equal(stats.count, real.length);
   assert.ok(stats.minJpy <= stats.medianJpy && stats.medianJpy <= stats.maxJpy);
   assert.equal(stats.latestJpy, 25900);
 });
 
-test('buildReissueForecast reflects scheduled July 2027 reissue shock for Ca Calra', () => {
+test('same-day multi-store auto-snapshots use daily/monthly medians without artificial jumps', () => {
   const figure = FIGURE_CATALOG.find((f) => f.id === 'hdge-12-calra')!;
-  const points = buildReissueForecast(figure, SEED_SNAPSHOTS, { horizonMonths: 12 }, '2026-12');
-  const reissuePt = points.find((p) => p.date === '2027-07');
+  const sameDay = [22783, 22880, 28163, 38888].map((priceJpy, i) => ({
+    id: `auto:2026-12-30:hdge-12-calra:store-${i}`,
+    figureId: figure.id,
+    date: '2026-12-30',
+    price: priceJpy,
+    currency: 'JPY' as const,
+    priceJpy,
+    source: 'Solaris Japan' as const,
+    condition: 'Sealed (Mint)' as const,
+    notes: 'Auto daily snapshot',
+    isBaseline: false,
+    isSample: false,
+    createdAt: '2026-12-30T02:00:00Z',
+  }));
+
+  const stats = computeSnapshotStats(sameDay);
+  assert.equal(stats.medianJpy, 25522);
+  assert.equal(stats.latestJpy, 25522);
+  assert.equal(stats.changePctFromFirst, 0);
+
+  const forecast = buildReissueForecast(figure, sameDay, { horizonMonths: 6 }, '2026-12');
+  const dec = forecast.find((p) => p.date === '2026-12');
+  const jan = forecast.find((p) => p.date === '2027-01');
+  assert.ok(dec && jan);
+  assert.equal(dec.actualMedianJpy, 25522);
+  assert.ok(
+    Math.abs(jan.projectedJpy - dec.actualMedianJpy) / dec.actualMedianJpy < 0.03,
+    `Expected smooth continuation from Dec median (${dec.actualMedianJpy}) to Jan (${jan.projectedJpy})`,
+  );
+});
+
+test('buildReissueForecast excludes sample baseline rows and reflects scheduled July 2027 reissue shock', () => {
+  const figure = FIGURE_CATALOG.find((f) => f.id === 'hdge-12-calra')!;
+  const pointsFromSamplesOnly = buildReissueForecast(figure, SEED_SNAPSHOTS, { horizonMonths: 12 }, '2026-12');
+  assert.equal(
+    pointsFromSamplesOnly.filter((p) => typeof p.actualMedianJpy === 'number').length,
+    0,
+    'Sample entries must not appear as observed historical medians',
+  );
+  const reissuePt = pointsFromSamplesOnly.find((p) => p.date === '2027-07');
   assert.ok(reissuePt, 'Expected 2027-07 reissue point in forecast');
   assert.equal(reissuePt.eventLabel, '2nd Reissue (Scheduled)');
-  // Reissue should keep projection close to MSRP (~22,880–25,500 JPY), not runaway high
   assert.ok(reissuePt.projectedJpy <= figure.msrpJpy * 1.15);
   assert.ok(reissuePt.lowJpy <= reissuePt.projectedJpy && reissuePt.projectedJpy <= reissuePt.highJpy);
+
+  const realHistory = SEED_SNAPSHOTS.filter((s) => s.figureId === 'hdge-12-calra').map((s) => ({
+    ...s,
+    isBaseline: false,
+    isSample: false,
+  }));
+  const pointsWithReal = buildReissueForecast(figure, realHistory, { horizonMonths: 12 }, '2026-12');
+  assert.ok(pointsWithReal.some((p) => typeof p.actualMedianJpy === 'number'));
 });
 
 test('assessPriceAnomaly flags suspiciously low bootleg pricing', () => {

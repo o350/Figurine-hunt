@@ -1,21 +1,32 @@
 import { useMemo, useState, type FormEvent } from 'react';
 import {
+  Clock,
   Download,
   ExternalLink,
   Globe,
   Loader2,
   Plus,
+  RefreshCw,
   RotateCcw,
   Search,
   Trash2,
 } from 'lucide-react';
+import { isAutoSnapshot } from '../lib/autoSnapshot';
 import {
   computeSnapshotStats,
+  isSampleSnapshot,
   snapshotsToCsv,
 } from '../lib/forecast';
-import { createSnapshot, deleteSnapshot, resetSnapshots, runMarketLookup } from '../lib/api';
+import {
+  createSnapshot,
+  deleteSnapshot,
+  resetSnapshots,
+  runMarketLookup,
+  StorageLockedError,
+} from '../lib/api';
 import { formatCurrency, formatJpy, formatPln } from '../lib/format';
 import type {
+  AutoSnapshotStatus,
   CurrencyCode,
   FigureSpec,
   FxRatesResponse,
@@ -67,6 +78,12 @@ interface TrackerViewProps {
   figure: FigureSpec;
   snapshots: PriceSnapshot[];
   fx: FxRatesResponse;
+  storageLocked?: boolean;
+  autoSnapshotStatus?: AutoSnapshotStatus | null;
+  runningDailySnapshot?: boolean;
+  dailySnapshotMessage?: string;
+  onRunDailySnapshots?: () => Promise<void>;
+  onStorageError?: (message: string) => void;
   onSnapshotsChange: (next: PriceSnapshot[]) => void;
   onSendToCalculator: (finding: SelectedFinding) => void;
   onAuthenticateFinding: (finding: SelectedFinding) => void;
@@ -76,12 +93,20 @@ export function TrackerView({
   figure,
   snapshots,
   fx,
+  storageLocked = false,
+  autoSnapshotStatus = null,
+  runningDailySnapshot = false,
+  dailySnapshotMessage = '',
+  onRunDailySnapshots,
+  onStorageError,
   onSnapshotsChange,
   onSendToCalculator,
   onAuthenticateFinding,
 }: TrackerViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [conditionFilter, setConditionFilter] = useState<'all' | ItemCondition>('all');
+  const [confirmRestoreOpen, setConfirmRestoreOpen] = useState(false);
+  const [restoring, setRestoring] = useState(false);
 
   // Form state
   const [date, setDate] = useState(() => new Date().toISOString().slice(0, 10));
@@ -120,11 +145,22 @@ export function TrackerView({
     });
   }, [figureSnapshots, searchQuery, conditionFilter]);
 
+  const realFigureSnapshots = useMemo(
+    () => figureSnapshots.filter((s) => !isSampleSnapshot(s)),
+    [figureSnapshots],
+  );
+
+  const sampleCountForFigure = figureSnapshots.length - realFigureSnapshots.length;
+  const totalRealCount = useMemo(
+    () => snapshots.filter((s) => !isSampleSnapshot(s)).length,
+    [snapshots],
+  );
+
   const stats = useMemo(() => computeSnapshotStats(figureSnapshots), [figureSnapshots]);
 
   const chartPoints = useMemo(() => {
     const byMonth = new Map<string, number[]>();
-    for (const s of figureSnapshots) {
+    for (const s of realFigureSnapshots) {
       const ym = s.date.slice(0, 7);
       const list = byMonth.get(ym) ?? [];
       list.push(s.priceJpy);
@@ -150,7 +186,7 @@ export function TrackerView({
           highJpy: Math.round(med),
         };
       });
-  }, [figureSnapshots]);
+  }, [realFigureSnapshots]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
@@ -181,6 +217,9 @@ export function TrackerView({
       setNotes('');
       setUrl('');
     } catch (err) {
+      if (err instanceof StorageLockedError) {
+        onStorageError?.(err.message);
+      }
       setFormError(err instanceof Error ? err.message : 'Failed to save snapshot.');
     } finally {
       setSaving(false);
@@ -188,21 +227,34 @@ export function TrackerView({
   };
 
   const handleDelete = async (id: string) => {
+    if (storageLocked) return;
     try {
       await deleteSnapshot(id);
       onSnapshotsChange(snapshots.filter((s) => s.id !== id));
     } catch (err) {
+      if (err instanceof StorageLockedError) {
+        onStorageError?.(err.message);
+      }
       setFormError(err instanceof Error ? err.message : 'Failed to delete snapshot.');
     }
   };
 
-  const handleResetBaseline = async () => {
+  const handleConfirmRestoreSamples = async () => {
+    if (storageLocked) return;
+    setRestoring(true);
     try {
       const fresh = await resetSnapshots();
       onSnapshotsChange(fresh);
       setFormError('');
+      setConfirmRestoreOpen(false);
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Failed to restore baseline data.');
+      if (err instanceof StorageLockedError) {
+        onStorageError?.(err.message);
+      }
+      setFormError(err instanceof Error ? err.message : 'Failed to restore sample data.');
+      setConfirmRestoreOpen(false);
+    } finally {
+      setRestoring(false);
     }
   };
 
@@ -237,17 +289,24 @@ export function TrackerView({
     if (listing.isReissue) noteParts.push('Reissue');
     if (listing.isPreOrder) noteParts.push('Pre-order');
     if (!listing.inStock) noteParts.push('Sold out reference');
-    const created = await createSnapshot({
-      figureId: figure.id,
-      date: today,
-      price: listing.price,
-      currency: listing.currency,
-      source: listing.storeName,
-      condition: listing.condition,
-      notes: noteParts.join(' · ').slice(0, 240),
-      url: listing.url,
-    });
-    onSnapshotsChange([created, ...snapshots]);
+    try {
+      const created = await createSnapshot({
+        figureId: figure.id,
+        date: today,
+        price: listing.price,
+        currency: listing.currency,
+        source: listing.storeName,
+        condition: listing.condition,
+        notes: noteParts.join(' · ').slice(0, 240),
+        url: listing.url,
+      });
+      onSnapshotsChange([created, ...snapshots]);
+    } catch (err) {
+      if (err instanceof StorageLockedError) {
+        onStorageError?.(err.message);
+      }
+      throw err;
+    }
   };
 
   return (
@@ -274,16 +333,18 @@ export function TrackerView({
                 {stats.count > 0 ? formatJpy(stats.medianJpy) : '—'}
               </div>
               <div className="text-[11px] font-mono tabular-nums text-[#7d8a9d]">
-                {stats.count > 0 ? formatPln(stats.medianJpy * fx.rates.JPY) : 'No entries'}
+                {stats.count > 0 ? formatPln(stats.medianJpy * fx.rates.JPY) : 'Log real sales'}
               </div>
             </div>
             <div>
-              <div className="text-[11px] text-[#7d8a9d]">Latest Snapshot</div>
+              <div className="text-[11px] text-[#7d8a9d]">Latest Day Median</div>
               <div className="font-mono tabular-nums text-base font-semibold text-[#fafafa]">
                 {stats.count > 0 ? formatJpy(stats.latestJpy) : '—'}
               </div>
               <div className="text-[11px] font-mono tabular-nums text-[#7d8a9d]">
-                {`${stats.changePctFromFirst >= 0 ? '+' : ''}${stats.changePctFromFirst}% vs earliest`}
+                {stats.count > 0
+                  ? `${stats.changePctFromFirst >= 0 ? '+' : ''}${stats.changePctFromFirst}% vs earliest`
+                  : 'Samples excluded'}
               </div>
             </div>
             <div>
@@ -291,7 +352,11 @@ export function TrackerView({
               <div className="font-mono tabular-nums text-sm font-semibold text-[#fafafa] mt-0.5">
                 {stats.count > 0 ? `${formatJpy(stats.minJpy)} – ${formatJpy(stats.maxJpy)}` : '—'}
               </div>
-              <div className="text-[11px] text-[#7d8a9d]">{`${stats.count} snapshots`}</div>
+              <div className="text-[11px] text-[#7d8a9d]">
+                {sampleCountForFigure > 0
+                  ? `${stats.count} real · ${sampleCountForFigure} sample`
+                  : `${stats.count} real snapshots`}
+              </div>
             </div>
             <div>
               <div className="text-[11px] text-[#7d8a9d]">Launch MSRP</div>
@@ -308,6 +373,7 @@ export function TrackerView({
       <LiveMarketPanel
         figure={figure}
         fx={fx}
+        storageLocked={storageLocked}
         onSendToCalculator={onSendToCalculator}
         onAuthenticateListing={onAuthenticateFinding}
         onLogListing={handleLogLiveListing}
@@ -321,7 +387,7 @@ export function TrackerView({
               Aftermarket Price History
             </h3>
             <p className="text-xs text-[#8a96a8] mt-0.5">
-              Monthly median in JPY across baseline reference and user-logged listings.
+              Monthly median in JPY across your logged listings only (sample rows are excluded).
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -343,6 +409,43 @@ export function TrackerView({
               Export CSV
             </button>
           </div>
+        </div>
+
+        <div className="mb-4 px-3.5 py-2.5 rounded-lg bg-[#0e1117] border border-[#232b3a] flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-start gap-2.5 min-w-0">
+            <Clock className="w-3.5 h-3.5 text-[#00d1c1] mt-0.5 shrink-0" />
+            <div className="min-w-0">
+              <div className="text-[#e2e8f0] font-medium">
+                {storageLocked
+                  ? 'Daily auto-snapshot · Paused (storage locked)'
+                  : 'Daily auto-snapshot · Active (UTC)'}
+              </div>
+              <div className="text-[11px] text-[#7d8a9d] mt-0.5">
+                {autoSnapshotStatus?.lastError
+                  ? autoSnapshotStatus.lastError
+                  : dailySnapshotMessage
+                    ? dailySnapshotMessage
+                    : autoSnapshotStatus?.lastRunAt
+                      ? `Last checked ${new Date(autoSnapshotStatus.lastRunAt).toLocaleString()} · added ${autoSnapshotStatus.lastAddedCount} new in-stock listing${autoSnapshotStatus.lastAddedCount === 1 ? '' : 's'} (5 live stores)`
+                      : 'Captures the lowest in-stock price per connected store once per UTC day while the server is running.'}
+              </div>
+            </div>
+          </div>
+          {onRunDailySnapshots && (
+            <button
+              type="button"
+              onClick={() => void onRunDailySnapshots()}
+              disabled={storageLocked || runningDailySnapshot || Boolean(autoSnapshotStatus?.running)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-[#2a3446] bg-[#18202e] hover:bg-[#222d40] text-[#00d1c1] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <RefreshCw
+                className={`w-3.5 h-3.5 ${runningDailySnapshot || autoSnapshotStatus?.running ? 'animate-spin' : ''}`}
+              />
+              {runningDailySnapshot || autoSnapshotStatus?.running
+                ? 'Capturing…'
+                : 'Run Daily Snapshot'}
+            </button>
+          )}
         </div>
 
         <PriceChart
@@ -393,13 +496,45 @@ export function TrackerView({
           </h3>
           <button
             type="button"
-            onClick={handleResetBaseline}
-            className="inline-flex items-center gap-1.5 text-xs text-[#8a96a8] hover:text-[#fafafa] transition-colors cursor-pointer"
+            disabled={storageLocked || restoring}
+            onClick={() => setConfirmRestoreOpen(true)}
+            className="inline-flex items-center gap-1.5 text-xs text-[#8a96a8] hover:text-[#fafafa] disabled:opacity-50 disabled:cursor-not-allowed transition-colors cursor-pointer"
           >
             <RotateCcw className="w-3.5 h-3.5" />
-            Restore Baseline Data
+            Restore Sample Data
           </button>
         </div>
+
+        {confirmRestoreOpen && (
+          <div
+            role="alertdialog"
+            aria-label="Confirm restoring sample data"
+            className="mb-4 p-3.5 rounded-lg bg-[#292115] border border-[#6e5225] flex flex-wrap items-center justify-between gap-3 text-xs"
+          >
+            <p className="text-[#fde68a]">
+              {`This will replace all saved entries (${totalRealCount} real snapshot${totalRealCount === 1 ? '' : 's'}) with the default sample set. Continue?`}
+            </p>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => setConfirmRestoreOpen(false)}
+                className="px-3 py-1.5 rounded-lg border border-[#5a421f] bg-[#1a150e] text-[#e2e8f0] hover:bg-[#2a2115] cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={restoring}
+                onClick={() => void handleConfirmRestoreSamples()}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#f59e0b] text-[#0b0f14] font-semibold hover:bg-[#fbbf24] disabled:opacity-60 cursor-pointer"
+              >
+                {restoring && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {restoring ? 'Restoring…' : 'Yes, Replace All'}
+              </button>
+            </div>
+          </div>
+        )}
 
         <form onSubmit={handleSubmit} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3">
           <div>
@@ -488,11 +623,11 @@ export function TrackerView({
           <div className="flex items-end">
             <button
               type="submit"
-              disabled={saving}
-              className="w-full h-10 inline-flex items-center justify-center gap-1.5 px-4 rounded-lg bg-[#00d1c1] text-[#091016] text-xs font-semibold hover:bg-[#1de3d4] disabled:opacity-60 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              disabled={saving || storageLocked}
+              className="w-full h-10 inline-flex items-center justify-center gap-1.5 px-4 rounded-lg bg-[#00d1c1] text-[#091016] text-xs font-semibold hover:bg-[#1de3d4] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Plus className="w-3.5 h-3.5" />}
-              {saving ? 'Saving…' : 'Save Snapshot'}
+              {storageLocked ? 'Storage Locked' : saving ? 'Saving…' : 'Save Snapshot'}
             </button>
           </div>
 
@@ -588,14 +723,27 @@ export function TrackerView({
                   </td>
                 </tr>
               ) : (
-                filteredSnapshots.map((s) => (
-                  <tr key={s.id} className="hover:bg-[#1a2230] transition-colors">
+                filteredSnapshots.map((s) => {
+                  const isSample = isSampleSnapshot(s);
+                  const isAuto = !isSample && isAutoSnapshot(s);
+                  return (
+                  <tr key={s.id} className={`hover:bg-[#1a2230] transition-colors ${isSample ? 'opacity-75' : ''}`}>
                     <td className="py-3 pr-3 font-mono tabular-nums text-[#cbd5e1] whitespace-nowrap">
                       {s.date}
                     </td>
                     <td className="py-3 px-2">
-                      <div className="font-medium text-[#e2e8f0] flex items-center gap-1.5">
+                      <div className="font-medium text-[#e2e8f0] flex flex-wrap items-center gap-1.5">
                         {s.source}
+                        {isSample && (
+                          <span className="text-[10px] font-mono uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#232b3a] text-[#9aa6b8]">
+                            Sample
+                          </span>
+                        )}
+                        {isAuto && (
+                          <span className="text-[10px] font-mono uppercase tracking-wide px-1.5 py-0.5 rounded bg-[#103034] text-[#00d1c1]">
+                            Auto
+                          </span>
+                        )}
                         {s.url && (
                           <a
                             href={s.url}
@@ -662,16 +810,18 @@ export function TrackerView({
                         </button>
                         <button
                           type="button"
+                          disabled={storageLocked}
                           onClick={() => handleDelete(s.id)}
                           aria-label={`Delete snapshot from ${s.source} on ${s.date}`}
-                          className="p-1 text-[#7d8a9d] hover:text-[#f87171] transition-colors cursor-pointer"
+                          className="p-1 text-[#7d8a9d] hover:text-[#f87171] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" />
                         </button>
                       </div>
                     </td>
                   </tr>
-                ))
+                  );
+                })
               )}
             </tbody>
           </table>

@@ -11,14 +11,25 @@ import {
 import {
   DEFAULT_FALLBACK_RATES,
   FIGURE_CATALOG,
-  SEED_SNAPSHOTS,
   SHIPPING_PRESETS,
 } from './data/catalog';
-import { fetchFxRates, fetchSnapshots } from './lib/api';
+import {
+  fetchAutoSnapshotStatus,
+  fetchFxRates,
+  fetchSnapshots,
+  runDailyAutoSnapshots,
+  StorageLockedError,
+} from './lib/api';
 import { computeSnapshotStats } from './lib/forecast';
 import { formatJpy } from './lib/format';
 import { convertBetweenCurrencies } from './lib/importCalc';
-import type { CurrencyCode, FxRatesResponse, PriceSnapshot, SelectedFinding } from './lib/types';
+import type {
+  AutoSnapshotStatus,
+  CurrencyCode,
+  FxRatesResponse,
+  PriceSnapshot,
+  SelectedFinding,
+} from './lib/types';
 import { CalculatorView, type CalculatorState } from './components/CalculatorView';
 import { TrackerView } from './components/TrackerView';
 import { ForecastView } from './components/ForecastView';
@@ -86,7 +97,12 @@ export default function App() {
     stale: true,
   });
   const [fxRefreshing, setFxRefreshing] = useState(false);
-  const [snapshots, setSnapshots] = useState<PriceSnapshot[]>(SEED_SNAPSHOTS);
+  const [snapshots, setSnapshots] = useState<PriceSnapshot[]>([]);
+  const [storageError, setStorageError] = useState('');
+  const [storageLocked, setStorageLocked] = useState(false);
+  const [autoSnapshotStatus, setAutoSnapshotStatus] = useState<AutoSnapshotStatus | null>(null);
+  const [runningDailySnapshot, setRunningDailySnapshot] = useState(false);
+  const [dailySnapshotMessage, setDailySnapshotMessage] = useState('');
   const [calcState, setCalcState] = useState<CalculatorState>(loadSavedCalcState);
   const [selectedFinding, setSelectedFinding] = useState<SelectedFinding | null>(null);
 
@@ -100,7 +116,23 @@ export default function App() {
     [snapshots, activeFigure.id],
   );
 
-  // Initial load of live NBP rates & persisted snapshots
+  const loadSnapshots = async () => {
+    try {
+      const rows = await fetchSnapshots();
+      setSnapshots(rows);
+      setStorageError('');
+      setStorageLocked(false);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Could not read saved snapshots from data/snapshots.json.';
+      setStorageError(msg);
+      setStorageLocked(true);
+    }
+  };
+
+  // Initial load of live NBP rates, persisted snapshots, and daily auto-snapshot status
   useEffect(() => {
     fetchFxRates(false)
       .then((data) => setFx(data))
@@ -108,12 +140,11 @@ export default function App() {
         /* fallback rates stay active */
       });
 
-    fetchSnapshots()
-      .then((rows) => {
-        if (rows.length > 0) setSnapshots(rows);
-      })
+    void loadSnapshots();
+    fetchAutoSnapshotStatus()
+      .then((status) => setAutoSnapshotStatus(status))
       .catch(() => {
-        /* baseline seed stays active */
+        /* status stays hidden if unreachable */
       });
   }, []);
 
@@ -158,6 +189,36 @@ export default function App() {
       /* keep current rates */
     } finally {
       setFxRefreshing(false);
+    }
+  };
+
+  const handleRunDailySnapshots = async () => {
+    if (storageLocked || runningDailySnapshot) return;
+    setRunningDailySnapshot(true);
+    setDailySnapshotMessage('');
+    try {
+      const res = await runDailyAutoSnapshots();
+      setSnapshots(res.snapshots);
+      setAutoSnapshotStatus(res.status);
+      setDailySnapshotMessage(
+        res.addedCount > 0
+          ? `Captured ${res.addedCount} new in-stock listing${res.addedCount === 1 ? '' : 's'} for ${res.status.lastRunDate ?? 'today'}.`
+          : `Today's snapshot is already up to date (${res.status.lastRunDate ?? 'UTC'}) — no duplicates added.`,
+      );
+    } catch (err) {
+      if (err instanceof StorageLockedError) {
+        setStorageError(err.message);
+        setStorageLocked(true);
+      } else {
+        setDailySnapshotMessage(
+          err instanceof Error ? err.message : 'Could not run daily snapshot capture.',
+        );
+      }
+      fetchAutoSnapshotStatus()
+        .then((status) => setAutoSnapshotStatus(status))
+        .catch(() => {});
+    } finally {
+      setRunningDailySnapshot(false);
     }
   };
 
@@ -367,6 +428,22 @@ export default function App() {
             </div>
           </div>
 
+          {storageError && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl bg-[#2a1a1d] border border-[#6e303a] flex flex-wrap items-center justify-between gap-3 text-xs text-[#fecaca]"
+            >
+              <span>{storageError}</span>
+              <button
+                type="button"
+                onClick={() => void loadSnapshots()}
+                className="px-3 py-1.5 rounded-lg border border-[#7f3945] bg-[#1b1114] text-[#fafafa] font-medium hover:bg-[#332025] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Retry Load
+              </button>
+            </div>
+          )}
+
           {activeTab === 'calculator' && (
             <CalculatorView
               figure={activeFigure}
@@ -390,6 +467,15 @@ export default function App() {
               figure={activeFigure}
               snapshots={snapshots}
               fx={fx}
+              storageLocked={storageLocked}
+              autoSnapshotStatus={autoSnapshotStatus}
+              runningDailySnapshot={runningDailySnapshot}
+              dailySnapshotMessage={dailySnapshotMessage}
+              onRunDailySnapshots={handleRunDailySnapshots}
+              onStorageError={(msg) => {
+                setStorageError(msg);
+                setStorageLocked(true);
+              }}
               onSnapshotsChange={setSnapshots}
               onSendToCalculator={handleCalculateFinding}
               onAuthenticateFinding={handleAuthenticateFinding}
