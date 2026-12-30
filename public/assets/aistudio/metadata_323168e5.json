@@ -1,0 +1,6 @@
+{
+  "name": "Calne Ca Tracker",
+  "description": "Calne Ca (Ca) aftermarket price tracker, Poland landed cost calculator, reissue-aware ML forecast, and anti-bootleg inspector.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
